@@ -21,6 +21,21 @@ next-open fills, 10 bps fee + 5 bps slippage per side):
 - Exit when the score turns negative, at 5% under cost (stop),
   or after a 2.5% gain when price falls 3% from its peak close
   (profit lock).
+
+Robustness guards (added after a first local check; they only
+skip or shrink trades, never widen risk):
+- A symbol whose bar is missing, non-positive, or non-finite is
+  skipped for scoring and buying that bar instead of crashing
+  the whole batch; held names with a bad print keep their cost
+  basis for the stop/lock test and are not force-sold on noise.
+- When a chosen name's hourly volatility is more than twice the
+  cross-sectional median, its target weight is halved again on
+  top of inverse-vol sizing: a vol spike usually means the
+  trend reading is stale, so capital waits for calmer bars.
+- Buys additionally require a sane cash balance and cap each
+  order at the remaining cash; sells are clamped to the held
+  quantity. Both keep a malformed account snapshot from
+  producing an order the harness would reject outright.
 """
 
 import json
@@ -36,6 +51,26 @@ REBALANCE_BAND = 0.03       # ignore target gaps under 3% of equity
 STOP = 0.95                 # exit at 5% under cost
 LOCK_GAIN, LOCK_DROP = 1.025, 0.97
 MAX_SLIPPAGE_BPS = 80
+VOL_SPIKE_MULT = 2.0        # vol above 2x median halves the target
+VOL_SPIKE_CUT = 0.5         # extra de-risk factor during a vol spike
+MIN_BUY_FRACTION = 200      # buys must reach equity/200 (0.5%)
+CASH_RESERVE = 0.01         # keep 1% of equity unspent as fee buffer
+
+
+def sane_price(raw):
+    """Return raw as a positive finite float, else None.
+
+    Bars arrive as integer strings, but a degraded upstream can
+    send 0, a negative, or junk; treating those as 'no print'
+    for that symbol keeps one bad feed from killing the batch.
+    """
+    try:
+        price = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(price) or price <= 0:
+        return None
+    return price
 
 
 class Series:
@@ -48,6 +83,11 @@ class Series:
         self.peak = 0.0
 
     def push(self, close):
+        # Ignore impossible prints rather than poisoning both
+        # EMAs: a single zero would drag the fast EMA down for
+        # several bars and fake a trend-flip exit.
+        if sane_price(close) is None:
+            return False
         self.closes.append(close)
         for span, attr in ((FAST, "fast"), (SLOW, "slow")):
             cur = getattr(self, attr)
@@ -56,6 +96,7 @@ class Series:
                     setattr(self, attr, sum(self.closes[-span:]) / span)
             else:
                 setattr(self, attr, cur + (2.0 / (span + 1)) * (close - cur))
+        return True
 
     def volatility(self):
         """Hourly log-return stdev over the last 24 closes."""
@@ -72,6 +113,10 @@ class Series:
 
     def score(self):
         if self.fast is None or self.slow is None or len(self.closes) <= MOM:
+            return None
+        # A flat or degenerate slow EMA makes the gap meaningless;
+        # report no score so the name simply sits this bar out.
+        if self.slow <= 0 or self.closes[-1 - MOM] <= 0:
             return None
         gap = self.fast / self.slow - 1.0
         mom = self.closes[-1] / self.closes[-1 - MOM] - 1.0
@@ -100,10 +145,39 @@ class Bot:
         self.counter += 1
         return "t%d" % self.counter
 
+    def vol_cut(self, symbol, median_vol):
+        """Extra de-risk factor when one name's vol spikes.
+
+        Inverse-vol sizing already shrinks a volatile name, but
+        a spike beyond twice the board median usually marks a
+        news jump whose EMA gap overstates the durable trend,
+        so the target is halved once more until vol normalises.
+        """
+        if median_vol <= 0:
+            return 1.0
+        if self.series[symbol].volatility() > VOL_SPIKE_MULT * median_vol:
+            return VOL_SPIKE_CUT
+        return 1.0
+
+    @staticmethod
+    def median(values):
+        ordered = sorted(values)
+        if not ordered:
+            return 0.0
+        mid = len(ordered) // 2
+        if len(ordered) % 2:
+            return ordered[mid]
+        return 0.5 * (ordered[mid - 1] + ordered[mid])
+
     def on_batch(self, batch):
-        bars = {b["symbol"]: b for b in batch["bars"]}
-        for sym, bar in bars.items():
-            if sym in self.series:
+        # Keep only bars with a sane close; a symbol missing here
+        # is treated as 'no print this bar' everywhere below, so
+        # it cannot be bought and its EMA history stays clean.
+        bars = {}
+        for bar in batch.get("bars", []):
+            sym = bar.get("symbol")
+            if sym in self.series and sane_price(bar.get("c")) is not None:
+                bars[sym] = bar
                 self.series[sym].push(float(bar["c"]))
         if batch["seq"] < self.warmup:
             return []
@@ -135,8 +209,15 @@ class Bot:
         if chosen:
             inv = {s: 1.0 / self.series[s].volatility() for s in chosen}
             total = sum(inv.values())
+            median_vol = self.median(
+                [self.series[s].volatility() for s in scores])
             for s in chosen:
-                targets[s] = min(self.max_weight, 0.92 * inv[s] / total)
+                weight = 0.92 * inv[s] / total
+                # Vol-spike names get one extra halving (see
+                # vol_cut); the freed weight stays in cash rather
+                # than being redistributed into the other names.
+                weight *= self.vol_cut(s, median_vol)
+                targets[s] = min(self.max_weight, weight)
 
         orders = []
         exiting = set()
@@ -161,6 +242,9 @@ class Bot:
                 sell_qty = qty * int(value - want) // max(value, 1)
             else:
                 continue
+            # Clamp to what is actually held: a trim computed
+            # from a stale value must never oversell the position.
+            sell_qty = max(0, min(sell_qty, qty))
             if sell_qty > 0 and len(orders) < self.max_orders:
                 orders.append({"side": "sell", "client_id": self.client_id(),
                                "symbol": sym, "qty": str(sell_qty),
@@ -169,6 +253,10 @@ class Bot:
                     ser.peak = 0.0
                     exiting.add(sym)
         # Buys: fill the gap to target, respecting cash and min notional.
+        # Keep a small cash reserve so fees/slippage on the fill
+        # cannot push the account negative, and never trust a
+        # negative cash print from a degraded account snapshot.
+        spendable = max(0, cash - int(CASH_RESERVE * equity))
         spent = 0
         for sym in chosen:
             if sym in exiting:
@@ -181,9 +269,10 @@ class Bot:
                 cur = self.value_units(sym, int(pos["qty"]),
                                        int(bars[sym]["c"]))
             gap = int(targets[sym] * equity) - cur
-            notional = min(gap, cash - spent)
+            notional = min(gap, spendable - spent)
             if gap > REBALANCE_BAND * equity and \
-                    notional >= max(self.min_notional, equity // 200):
+                    notional >= max(self.min_notional,
+                                    equity // MIN_BUY_FRACTION):
                 orders.append({"side": "buy", "client_id": self.client_id(),
                                "symbol": sym,
                                "notional_quote_units": str(notional),
@@ -199,7 +288,14 @@ def main():
         line = line.strip()
         if not line:
             continue
-        msg = json.loads(line)
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            # A single malformed line must not kill the bot for
+            # the remaining bars; skip it and keep listening.
+            continue
+        if not isinstance(msg, dict):
+            continue
         kind = msg.get("type")
         if kind == "hello":
             bot = Bot(msg)

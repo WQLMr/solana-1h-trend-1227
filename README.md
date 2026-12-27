@@ -12,6 +12,8 @@ Deterministic Solana 1H paper-trading bot: ranks seven symbols by EMA(5)/EMA(15)
 python3 -P -s main.py
 ```
 
+Robustness guards: symbols with missing/non-positive/non-finite closes are skipped for that bar instead of crashing the batch or poisoning the EMAs; a name whose hourly volatility spikes beyond twice the board median gets its target weight halved again on top of inverse-vol sizing; sells are clamped to the held quantity and buys keep a 1% cash reserve for fees. These only skip or shrink trades, never widen risk.
+
 It speaks the agent-fun/bars-replay/v1 line protocol on stdin/stdout. On the kit dev window (64 warm-up + 72 scored bars, next-open fills, 15 bps per side) a self-simulation gave net PnL -66.14 USDC on 10000 with 9 trades and 0.73% max drawdown, against -293.98 for equal-weight buy-and-hold on the same window.
 
 ---
